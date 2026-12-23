@@ -1,0 +1,454 @@
+#!/bin/bash
+# mb — drive the user's real Safari or Google Chrome via osascript.
+# Usage: mb [-b chrome|safari] <command> [args]
+#   tabs                     list windows/tabs (w:t  title  url), * = active
+#   tab W:T                  activate tab T of window W
+#   open URL                 open URL in a new tab (front window)
+#   go URL                   load URL in the active tab
+#   back | forward | reload
+#   wait [SECS]              wait until document.readyState == complete (default 15s max)
+#   text [MAXCHARS]          visible text of the page (default 20000)
+#   find [QUERY]             list visible interactive elements as ref_N (filtered by QUERY)
+#   click REF|CSS            click element (ref_N from find, or a CSS selector)
+#   type REF|CSS TEXT        set value of input/textarea/contenteditable + fire input/change
+#   select REF|CSS VALUE     choose option in a <select> by value or visible text
+#   scroll REF|CSS|top|bottom|PIXELS
+#   js CODE                  run JS in active tab, print result (wrap in an IIFE that returns a string)
+#   key KEYS                 real keystroke to the browser via System Events, e.g. "return", "tab", "cmd+l", "hello"
+#   shot FILE.png            screenshot of the browser's front window
+#   url | title              print current URL / title
+#   snap [MAXTEXT] [QUERY]   ONE call: url + title + refs + text head (start here)
+#   waitfor TEXT [SECS]      poll until page text or URL contains TEXT (SPAs, after clicks)
+#   do 'cmd' 'cmd' ...       batch several commands in one call, stops on first failure
+#   fan [--show] URL... [-- cmds]  run cmds on all URLs IN PARALLEL, one Claude critter each.
+#                            default: tabs in Claude's own background window (your window/tab untouched)
+#                            --show: each URL in its own tiled, visible window
+#   point REF|CSS            glide the visible cursor to an element
+#   close ID...              close Chrome tabs this tool opened
+# Options: -b chrome|safari   -t TABID|W:T (target a tab, works in background, enables parallel jobs)
+# Env: MB_CURSOR=0 (no cursor, fastest)  MB_AGENT=name (cursor label)
+set -uo pipefail
+
+B="${MB_BROWSER:-chrome}"; TGT="${MB_TAB:-}"
+while [[ "${1:-}" == -b || "${1:-}" == -t ]]; do
+  [[ "$1" == -b ]] && B="$2"; [[ "$1" == -t ]] && TGT="$2"; shift 2
+done
+CURSOR="${MB_CURSOR:-1}"                 # 0 = no visible cursor (max speed)
+AGENT="${MB_AGENT:-Claude}"              # label on the cursor; each parallel worker gets its own
+case "$B" in
+  chrome|Chrome) APP="Google Chrome" ;;
+  safari|Safari) APP="Safari" ;;
+  *) echo "unknown browser: $B (use chrome|safari)" >&2; exit 2 ;;
+esac
+CMD="${1:-}"; shift || true
+
+jsq() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
+
+# Run JS in the active tab; JS arrives via argv so no AppleScript escaping is needed.
+runjs() {
+  if [[ -n "$TGT" ]]; then runjs_tgt "$1"; return; fi
+  if [[ "$APP" == "Safari" ]]; then
+    osascript - "$1" <<'EOF' 2>&1
+on run argv
+  tell application "Safari" to do JavaScript (item 1 of argv) in current tab of front window
+end run
+EOF
+  else
+    osascript - "$1" <<'EOF' 2>&1
+on run argv
+  tell application "Google Chrome" to execute active tab of front window javascript (item 1 of argv)
+end run
+EOF
+  fi
+}
+
+as() { osascript - "$@" 2>&1; }
+
+# JS in a specific tab: Chrome tab id (from open/fan) or W:T index (both browsers)
+runjs_tgt() {
+  if [[ "$TGT" == *:* ]]; then
+    osascript - "$1" "${TGT%%:*}" "${TGT##*:}" "$APP" <<'EOF' 2>&1
+on run argv
+  set w to (item 2 of argv) as integer
+  set t to (item 3 of argv) as integer
+  if (item 4 of argv) is "Safari" then
+    tell application "Safari" to return do JavaScript (item 1 of argv) in tab t of window w
+  else
+    tell application "Google Chrome" to return execute tab t of window w javascript (item 1 of argv)
+  end if
+end run
+EOF
+  else
+    osascript - "$1" "$TGT" <<'EOF' 2>&1
+on run argv
+  set tid to (item 2 of argv)
+  tell application "Google Chrome"
+    repeat with w in windows
+      repeat with t in tabs of w
+        if ((id of t) as text) = tid then return execute t javascript (item 1 of argv)
+      end repeat
+    end repeat
+  end tell
+  return "error: no Chrome tab with id " & tid
+end run
+EOF
+  fi
+}
+
+# Visible cursor: animated arrow + name badge, ripple on click, outline flash on target.
+curjs() { # -> JS prelude: cute pixel Claude critter cursor in a Shadow DOM (site CSS can't hide it)
+  local h=0 c; for ((i=0;i<${#AGENT};i++)); do h=$(( (h*31 + $(printf '%d' "'${AGENT:$i:1}")) % 360 )); done
+  c="hsl($h,70%,58%)"; [[ "$AGENT" == Claude ]] && c="#d97757"
+  cat <<JS
+(()=>{if(window.__mb&&document.getElementById('__mb_cur'))return;const C='$c',L=$(jsq "$AGENT");
+const old=document.getElementById('__mb_cur');old&&old.remove();
+const host=document.createElement('mb-cursor');host.id='__mb_cur';const I=' !important;';
+host.style.cssText='all:initial'+I+'display:block'+I+'position:fixed'+I+'left:0'+I+'top:0'+I+'width:0'+I+'height:0'+I+'z-index:2147483647'+I+'pointer-events:none'+I+'transition:transform .42s cubic-bezier(.22,.9,.24,1)'+I+'transform:translate('+(innerWidth-90)+'px,'+(innerHeight-70)+'px)'+I;
+const sh=host.attachShadow({mode:'closed'});
+sh.innerHTML='<style>'+
+'.w{position:absolute;left:-30px;top:-44px;filter:drop-shadow(0 2px 3px rgba(0,0,0,.35))}'+
+'.b{animation:bob .9s ease-in-out infinite}'+
+'@keyframes bob{0%,100%{transform:translateY(0)}50%{transform:translateY(-3px)}}'+
+'.eye{animation:blink 3.4s infinite;transform-origin:center;transform-box:fill-box}'+
+'@keyframes blink{0%,92%,100%{transform:scaleY(1)}95%{transform:scaleY(.1)}}'+
+'.walk .l1,.walk .l3{animation:step .18s steps(2) infinite}.walk .l2,.walk .l4{animation:step .18s steps(2) infinite reverse}'+
+'@keyframes step{0%{transform:translateY(0)}100%{transform:translateY(-1px)}}'+
+'.tap .arm{animation:tap .25s ease-out 2}@keyframes tap{50%{transform:translate(1px,1px)}}'+
+'.tag{position:absolute;left:-26px;top:2px;font:700 10px -apple-system,system-ui,sans-serif;color:#fff;background:'+C+';padding:2px 7px;border-radius:9px;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,.3)}'+
+'.dot{position:absolute;left:-3px;top:-3px;width:6px;height:6px;border-radius:50%;background:'+C+';box-shadow:0 0 0 2px #fff}'+
+'</style><div class="dot"></div><div class="w"><svg class="b" width="40" height="32" viewBox="0 0 20 16" shape-rendering="crispEdges">'+
+'<rect x="3" y="3" width="14" height="8" fill="'+C+'"/><rect x="4" y="2" width="12" height="1" fill="'+C+'"/>'+
+'<g class="arm"><rect x="17" y="6" width="2" height="2" fill="'+C+'"/><rect x="18" y="8" width="2" height="2" fill="'+C+'"/></g>'+
+'<rect x="1" y="6" width="2" height="2" fill="'+C+'"/>'+
+'<rect class="eye" x="6" y="5" width="2" height="3" fill="#1f1e1d"/><rect class="eye" x="12" y="5" width="2" height="3" fill="#1f1e1d"/>'+
+'<rect class="l1" x="4" y="11" width="2" height="3" fill="'+C+'"/><rect class="l2" x="7" y="11" width="2" height="3" fill="'+C+'"/>'+
+'<rect class="l3" x="11" y="11" width="2" height="3" fill="'+C+'"/><rect class="l4" x="14" y="11" width="2" height="3" fill="'+C+'"/>'+
+'</svg></div><div class="tag">'+L.replace(/</g,'')+'</div>';
+document.documentElement.appendChild(host);const w=sh.querySelector('.w');
+window.__mb={move(x,y){w.classList.add('walk');host.style.setProperty('transform','translate('+x+'px,'+y+'px)','important');clearTimeout(this.t);this.t=setTimeout(()=>w.classList.remove('walk'),450)},
+ripple(x,y){w.classList.add('tap');setTimeout(()=>w.classList.remove('tap'),520);const r=document.createElement('mb-ripple');r.style.cssText='all:initial'+I+'position:fixed'+I+'left:'+(x-14)+'px'+I+'top:'+(y-14)+'px'+I+'width:28px'+I+'height:28px'+I+'border-radius:50%'+I+'border:2px solid '+C+I+'z-index:2147483646'+I+'pointer-events:none'+I+'transition:transform .45s ease-out,opacity .45s ease-out'+I;document.documentElement.appendChild(r);requestAnimationFrame(()=>{r.style.setProperty('transform','scale(1.9)','important');r.style.setProperty('opacity','0','important')});setTimeout(()=>r.remove(),520)},
+flash(e){const o=e.style.outline,f=e.style.outlineOffset;e.style.outline='2px solid '+C;e.style.outlineOffset='2px';setTimeout(()=>{e.style.outline=o;e.style.outlineOffset=f},700)}}})();
+JS
+}
+
+
+aim() { # glide the cursor to the element, then pause for the animation
+  [[ "$CURSOR" == 0 ]] && return 0
+  local S; S="$(sel "$1")"
+  runjs "$(curjs)(()=>{const e=document.querySelector(${S});if(!e)return 'no element';const r0=e.getBoundingClientRect();if(r0.top<0||r0.bottom>innerHeight)e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();__mb.move(r.left+r.width/2,r.top+r.height/2);__mb.flash(e);return 'ok'})()" >/dev/null
+  sleep 0.44
+}
+
+sel() { # ref_N | N | CSS  ->  JSON-quoted CSS selector
+  local r="$1"
+  if [[ "$r" =~ ^(ref_)?([0-9]+)$ ]]; then jsq "[data-mb-ref=\"${BASH_REMATCH[2]}\"]"; else jsq "$r"; fi
+}
+
+findjs() { # QUERY LIMIT [VIEWPORT_ONLY 0|1] -> JS listing visible interactive elements as ref_N
+  local q; q="$(jsq "$1")"
+  local body="(()=>{const q=${q}.toLowerCase();let i=0;const out=[];
+document.querySelectorAll('[data-mb-ref]').forEach(e=>e.removeAttribute('data-mb-ref'));
+for(const e of document.querySelectorAll('a,button,input,textarea,select,summary,[role=button],[role=link],[role=tab],[role=menuitem],[role=checkbox],[role=option],[onclick],[contenteditable=true]')){
+ const r=e.getBoundingClientRect(); if(!r.width||!r.height) continue;
+ const s=getComputedStyle(e); if(s.visibility==='hidden'||s.display==='none') continue;
+ const t=(e.getAttribute('aria-label')||e.innerText||e.value||e.placeholder||e.title||e.name||e.id||'').trim().replace(/\\s+/g,' ').slice(0,70);
+ const off=r.top>innerHeight||r.bottom<0; if(${3:-0}&&off) continue;
+ if(q&&!t.toLowerCase().includes(q)&&!(e.href||'').toLowerCase().includes(q)) continue;
+ i++; e.setAttribute('data-mb-ref',i);
+ out.push('ref_'+i+' '+e.tagName.toLowerCase()+(e.type&&e.tagName!=='BUTTON'?'['+e.type+']':'')+' \"'+t+'\"'+(e.href?' -> '+e.href:'')+(off?' (off)':''));
+ if(i>=${2}) break;}
+return out.join('\\n')||'none'})()"
+  printf '%s' "$body"
+}
+
+WSF="${TMPDIR:-/tmp}/mb-claude-workspace"
+front_app() { osascript -l JavaScript -e 'ObjC.import("AppKit");$.NSWorkspace.sharedWorkspace.frontmostApplication.localizedName.js' 2>/dev/null; }
+# Open URL as a tab in Claude's own Chrome window (created once, then reused). Never touches the user's
+# window or active tab; if a window had to be created, focus goes straight back to whatever the user was in.
+ws_tab() {
+  # Background tab at the end of the user's own front window; their active tab is re-selected
+  # immediately, so their view never moves (works in full screen too). Prints the new tab id.
+  osascript - "$1" <<'EOF' 2>&1
+on run argv
+  tell application "Google Chrome"
+    if (count of windows) = 0 then
+      set w to make new window
+      set URL of active tab of w to (item 1 of argv)
+      return (id of active tab of w) as text
+    end if
+    set w to front window
+    set prev to active tab index of w
+    tell w to set nt to make new tab at end of tabs with properties {URL:(item 1 of argv)}
+    set active tab index of w to prev
+    return (id of nt) as text
+  end tell
+end run
+EOF
+}
+
+case "$CMD" in
+  tabs)
+    if [[ "$APP" == "Safari" ]]; then
+      as <<'EOF'
+set out to ""
+tell application "Safari"
+  repeat with w from 1 to count of windows
+    set ct to index of current tab of window w
+    repeat with t from 1 to count of tabs of window w
+      set m to "  "
+      if t = ct then set m to "* "
+      set out to out & m & w & ":" & t & "  " & (name of tab t of window w) & "  " & (URL of tab t of window w) & linefeed
+    end repeat
+  end repeat
+end tell
+return out
+EOF
+    else
+      as <<'EOF'
+set out to ""
+tell application "Google Chrome"
+  repeat with w from 1 to count of windows
+    set ai to active tab index of window w
+    repeat with t from 1 to count of tabs of window w
+      set m to "  "
+      if t = ai then set m to "* "
+      set out to out & m & w & ":" & t & "  " & (title of tab t of window w) & "  " & (URL of tab t of window w) & linefeed
+    end repeat
+  end repeat
+end tell
+return out
+EOF
+    fi ;;
+  tab)
+    W="${1%%:*}"; T="${1##*:}"
+    if [[ "$APP" == "Safari" ]]; then
+      as "$W" "$T" <<'EOF'
+on run argv
+  tell application "Safari"
+    set current tab of window ((item 1 of argv) as integer) to tab ((item 2 of argv) as integer) of window ((item 1 of argv) as integer)
+    set index of window ((item 1 of argv) as integer) to 1
+  end tell
+end run
+EOF
+    else
+      as "$W" "$T" <<'EOF'
+on run argv
+  tell application "Google Chrome"
+    set active tab index of window ((item 1 of argv) as integer) to ((item 2 of argv) as integer)
+    set index of window ((item 1 of argv) as integer) to 1
+  end tell
+end run
+EOF
+    fi ;;
+  open)
+    # Chrome: new tab in Claude's own window, prints the tab id (user's window/tab untouched).
+    # Safari (no tab ids): new tab in the front window.
+    if [[ "$APP" == "Safari" ]]; then
+      as "$1" <<'EOF'
+on run argv
+  tell application "Safari"
+    if (count of windows) = 0 then make new document
+    tell front window to make new tab at end of tabs with properties {URL:(item 1 of argv)}
+    return (index of front window as text) & ":" & ((count of tabs of front window) as text)
+  end tell
+end run
+EOF
+    else ws_tab "$1"; fi ;;
+  go)
+    if [[ -n "$TGT" ]]; then runjs "location.href=$(jsq "$1");'ok'"
+    elif [[ "$APP" == "Safari" ]]; then
+      as "$1" <<'EOF'
+on run argv
+  tell application "Safari" to set URL of current tab of front window to (item 1 of argv)
+end run
+EOF
+    else
+      as "$1" <<'EOF'
+on run argv
+  tell application "Google Chrome" to set URL of active tab of front window to (item 1 of argv)
+end run
+EOF
+    fi ;;
+  back)    runjs 'history.back();"ok"' ;;
+  forward) runjs 'history.forward();"ok"' ;;
+  reload)  runjs 'location.reload();"ok"' ;;
+  url)     runjs 'location.href' ;;
+  title)   runjs 'document.title' ;;
+  wait)
+    MAX="${1:-15}"; i=0
+    sleep 1.2
+    while (( i < MAX * 2 )); do
+      RS="$(runjs 'document.readyState')"
+      [[ "$RS" == "complete" ]] && { echo complete; exit 0; }
+      [[ "$RS" == *"error"* ]] && { echo "$RS"; exit 1; }
+      sleep 0.5; ((i++))
+    done
+    echo "timeout (readyState: $(runjs 'document.readyState'))"; exit 1 ;;
+  text)
+    runjs "(()=>{const t=(document.body?document.body.innerText:'');return t.length>${1:-20000}?t.slice(0,${1:-20000})+'\n[...truncated, '+t.length+' chars]':t})()" ;;
+  find) runjs "$(findjs "${1:-}" 200)" ;;
+  snap)
+    # one round trip: url, title, interactive refs, text head  (like read_page)
+    runjs "(()=>{const refs=$(findjs "${2:-}" 80 1);const t=(document.body?document.body.innerText:'').replace(/\\n{3,}/g,'\\n\\n');const m=${1:-1500};
+return 'URL: '+location.href+'\\nTITLE: '+document.title+'\\n--- refs\\n'+refs+'\\n--- text\\n'+(t.length>m?t.slice(0,m)+'\\n[...'+t.length+' chars, use text]':t)})()" ;;
+  waitfor)
+    # poll until page text (or URL) contains NEEDLE
+    N="$(jsq "$1")"; MAX="${2:-15}"; i=0
+    while (( i < MAX * 4 )); do
+      R="$(runjs "(document.body&&document.body.innerText.includes(${N}))||location.href.includes(${N})?'yes':'no'")"
+      [[ "$R" == yes ]] && { echo "found: $1"; exit 0; }
+      [[ "$R" == *error* ]] && { echo "$R"; exit 1; }
+      sleep 0.25; ((i++))
+    done
+    echo "timeout waiting for: $1"; exit 1 ;;
+  do)
+    # batch: mb do 'go https://x.com' 'wait' 'snap'   (each arg = one command line, stops on first failure)
+    SELF="$0"; for c in "$@"; do eval "set -- $c"; echo "> $c"; MB_TAB="$TGT" "$SELF" -b "$B" "$@" || { echo "stopped at: $c"; exit 1; }; done ;;
+  click)
+    S="$(sel "$1")"; aim "$1"
+    runjs "$( [[ "$CURSOR" != 0 ]] && curjs )(()=>{const e=document.querySelector(${S});if(!e)return 'no element: '+${S};const r0=e.getBoundingClientRect();if(r0.top<0||r0.bottom>innerHeight)e.scrollIntoView({block:'center'});
+const r=e.getBoundingClientRect();window.__mb&&__mb.ripple(r.left+r.width/2,r.top+r.height/2);
+for(const ty of ['pointerdown','mousedown','pointerup','mouseup']) e.dispatchEvent(new MouseEvent(ty,{bubbles:true,cancelable:true,view:window}));
+e.click();return 'clicked '+e.tagName.toLowerCase()})()" ;;
+  type)
+    S="$(sel "$1")"; T="$(jsq "$2")"; aim "$1"
+    runjs "(()=>{const e=document.querySelector(${S});if(!e)return 'no element: '+${S};e.focus();const v=${T};
+if(e.isContentEditable){e.textContent=v}else{const p=e instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+const d=Object.getOwnPropertyDescriptor(p,'value');d&&d.set?d.set.call(e,v):e.value=v}
+e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return 'typed into '+e.tagName.toLowerCase()})()" ;;
+  select)
+    S="$(sel "$1")"; V="$(jsq "$2")"; aim "$1"
+    runjs "(()=>{const e=document.querySelector(${S});if(!e)return 'no element';const v=${V};
+const o=[...e.options].find(o=>o.value===v||o.text.trim()===v);if(!o)return 'no option: '+v;e.value=o.value;
+e.dispatchEvent(new Event('change',{bubbles:true}));return 'selected '+o.text})()" ;;
+  scroll)
+    A="${1:-bottom}"
+    if [[ "$A" == top ]]; then runjs 'scrollTo(0,0);"top"'
+    elif [[ "$A" == bottom ]]; then runjs 'scrollTo(0,document.body.scrollHeight);"bottom"'
+    elif [[ "$A" =~ ^-?[0-9]+$ ]]; then runjs "scrollBy(0,$A);'scrolled $A'"
+    else S="$(sel "$A")"; runjs "(()=>{const e=document.querySelector(${S});if(!e)return 'no element';e.scrollIntoView({block:'center'});return 'scrolled to element'})()"; fi ;;
+  js) runjs "$1" ;;
+  key)
+    # needs Accessibility permission for the app running osascript
+    as "$APP" "$1" <<'EOF'
+on run argv
+  set appName to item 1 of argv
+  set k to item 2 of argv
+  tell application appName to activate
+  delay 0.2
+  set mods to {}
+  set AppleScript's text item delimiters to "+"
+  set parts to text items of k
+  set AppleScript's text item delimiters to ""
+  set main to last item of parts
+  if (count of parts) > 1 then
+    repeat with p in (items 1 thru -2 of parts)
+      set p to contents of p
+      if p is "cmd" then set end of mods to command down
+      if p is "shift" then set end of mods to shift down
+      if p is "alt" or p is "option" then set end of mods to option down
+      if p is "ctrl" then set end of mods to control down
+    end repeat
+  end if
+  tell application "System Events"
+    if main is "return" then
+      key code 36 using mods
+    else if main is "enter" then
+      key code 76 using mods
+    else if main is "tab" then
+      key code 48 using mods
+    else if main is "esc" or main is "escape" then
+      key code 53 using mods
+    else if main is "delete" or main is "backspace" then
+      key code 51 using mods
+    else if main is "left" then
+      key code 123 using mods
+    else if main is "right" then
+      key code 124 using mods
+    else if main is "down" then
+      key code 125 using mods
+    else if main is "up" then
+      key code 126 using mods
+    else
+      keystroke main using mods
+    end if
+  end tell
+  return "key " & k
+end run
+EOF
+    ;;
+  shot)
+    OUT="${1:?shot needs FILE.png}"
+    B4="$(as "$APP" <<'EOF'
+on run argv
+  tell application (item 1 of argv)
+    activate
+    set b to bounds of front window
+  end tell
+  return ((item 1 of b) as string) & "," & ((item 2 of b) as string) & "," & (((item 3 of b) - (item 1 of b)) as string) & "," & (((item 4 of b) - (item 2 of b)) as string)
+end run
+EOF
+)"
+    sleep 0.3
+    screencapture -x -R"$B4" "$OUT" && echo "$OUT" ;;
+  point) aim "$1"; echo "pointed" ;;
+  close)
+    # close Chrome tab ids you opened (never the user's own tabs)
+    for id in "$@"; do osascript - "$id" <<'EOF' 2>&1
+on run argv
+  set tid to (item 1 of argv)
+  tell application "Google Chrome"
+    repeat with w in windows
+      repeat with t in tabs of w
+        if ((id of t) as text) = tid then
+          close t
+          return "closed " & tid
+        end if
+      end repeat
+    end repeat
+  end tell
+  return "no tab " & tid
+end run
+EOF
+    done ;;
+  fan)
+    # mb fan URL [URL...] [-- 'cmd' 'cmd' ...]
+    # Opens each URL in its own tiled Chrome window, then runs the commands on all of them IN PARALLEL,
+    # each with its own coloured cursor ("Claude 1", "Claude 2", ...). Prints results per window + tab ids.
+    SHOW=0; [[ "${1:-}" == --show ]] && { SHOW=1; shift; }
+    URLS=(); while [[ $# -gt 0 && "$1" != -- ]]; do URLS+=("$1"); shift; done; [[ "${1:-}" == -- ]] && shift
+    CMDS=("$@"); [[ ${#CMDS[@]} -eq 0 ]] && CMDS=('snap 1500')
+    N=${#URLS[@]}; (( N == 0 )) && { echo "fan needs URLs"; exit 2; }
+    [[ "$APP" != "Google Chrome" ]] && { echo "fan is Chrome-only (needs tab ids)"; exit 2; }
+    SCR="$(osascript -l JavaScript -e 'ObjC.import("AppKit");var f=$.NSScreen.mainScreen.visibleFrame;Math.round(f.size.width)+" "+Math.round(f.size.height)')"
+    SW="${SCR% *}"; SH="${SCR#* }"; TOP=$(( 25 ))
+    COLS=$(python3 -c "import math;print(math.ceil(math.sqrt($N)))"); ROWS=$(( (N + COLS - 1) / COLS ))
+    CW=$(( SW / COLS )); CH=$(( (SH) / ROWS ))
+    OUT="$(mktemp -d)"; IDS=()
+    for ((k=0;k<N;k++)); do
+      if (( SHOW == 0 )); then IDS+=("$(ws_tab "${URLS[$k]}")"); continue; fi
+      cx=$(( (k % COLS) * CW )); cy=$(( TOP + (k / COLS) * CH ))
+      IDS+=("$(osascript - "${URLS[$k]}" "$cx" "$cy" "$((cx+CW))" "$((cy+CH))" <<'EOF' 2>&1
+on run argv
+  tell application "Google Chrome"
+    set w to make new window
+    set URL of active tab of w to (item 1 of argv)
+    set bounds of w to {(item 2 of argv) as integer, (item 3 of argv) as integer, (item 4 of argv) as integer, (item 5 of argv) as integer}
+    set index of w to 1
+    activate
+    return id of active tab of w
+  end tell
+end run
+EOF
+)")
+    done
+    for ((k=0;k<N;k++)); do
+      ( MB_AGENT="${MB_AGENT_PREFIX:-Claude} $((k+1))" "$0" -b "$B" -t "${IDS[$k]}" do 'wait' "${CMDS[@]}" > "$OUT/$k" 2>&1 ) &
+    done
+    wait
+    for ((k=0;k<N;k++)); do echo "===== [$((k+1))] tab ${IDS[$k]}  ${URLS[$k]}"; cat "$OUT/$k"; done
+    echo "===== tab ids: ${IDS[*]}   (mb close ${IDS[*]} when done)"
+    rm -rf "$OUT" ;;
+  ""|-h|--help|help) sed -n '2,24p' "$0" ;;
+  *) echo "unknown command: $CMD (mb help)" >&2; exit 2 ;;
+esac
